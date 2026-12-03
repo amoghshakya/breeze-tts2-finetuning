@@ -30,8 +30,11 @@ training scope, checksums, evaluation limits, licence, and required notices.
 | LoRA lifecycle | Trainable-parameter receipt, checkpoint, resume, adapter export, merge, and fresh-process merged reload |
 | Adapter release runtime | Manifest-driven adapter loading with base revision, base-file, and adapter checksum validation |
 | Full SFT | BF16 synthesis model with frozen codec and text encoder, FP32-master SGD or Adafactor, family learning-rate multipliers, and bounded checkpoints |
+| Trainable text encoder | Optional full-SFT text encoder with `--train-text-encoder` and its own `--text-encoder-lr-multiplier` (codec stays frozen) |
 | Full-SFT sweeps | JSON plans, multiple seeds, independent schedule horizons, validation-only trials, and lightweight finalist exports |
-| Evaluation | Matched prompts and seeds, ASR, speaker similarity, acoustic diagnostics, confidence intervals, and an opaque blind-listening pack |
+| Multi-speaker data | Per-source sampling weights (`--source-weights`) and speaker-disjoint validation (`--speaker-disjoint-validation`) |
+| New language support | Nepali/Devanagari manifest validation (NFC, zero-width characters), tokenizer byte-fallback fail-loud, and training/inference token-id parity |
+| Evaluation | Matched prompts and seeds, ASR (configurable backend/language/normalization), WER + CER, speaker similarity, acoustic diagnostics, confidence intervals, and an opaque blind-listening pack |
 | Safety and reproducibility | Refuses output overwrite, hashes source audio and artifacts, records Git state, writes atomic receipts, and handles SIGTERM at checkpoint boundaries |
 
 These tools were exercised on an NVIDIA RTX 3090 Ti. That establishes the
@@ -51,21 +54,48 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
+Evaluation additionally needs `requirements-eval.txt` (faster-whisper, librosa,
+speechbrain). Do not install these into a system Python; use the project venv
+or `uv`.
+
 Obtain Breeze TTS 2 separately from its official distribution after reading and
 accepting its model agreement. Do not add the checkpoint to this repository.
 
 ## Dataset manifest
 
-Create separate train and validation JSONL files. Each row has an absolute audio
-path and its exact transcript:
+Create separate train and validation JSONL files. Each row has an audio path and
+its exact transcript:
 
 ```json
 {"audio":"/data/speaker/0001.wav","text":"The exact words spoken in this file."}
 ```
 
-Use clean, single-speaker recordings and only material for which you have all
-necessary rights and consent. Keep the validation recordings disjoint from the
-training recordings.
+Rows may optionally declare `speaker` and `source` for multi-speaker data:
+
+```json
+{"audio":"/data/spk3/0042.wav","text":"नेपालमा स्वागत छ।","speaker":"spk3","source":"nepali-corpus"}
+```
+
+Use clean recordings and only material for which you have all necessary rights
+and consent. Keep the validation recordings disjoint from the training
+recordings.
+
+### Manifest validation and tokenizer checks
+
+Before caching, validate manifests offline (no model weights needed):
+
+```bash
+# Reject non-NFC text, zero-width characters, and empty/missing fields
+python -m training.manifest_validator --manifest /data/train.jsonl
+
+# Fail loudly if the tokenizer cannot encode Devanagari natively
+python -m training.tokenizer_stats \
+  --manifest /data/train.jsonl --model-root "$BREEZE_MODEL_ROOT"
+```
+
+The tokenizer-stats script exits non-zero if any byte-fallback token is found,
+which means part of the transcript would be degraded into raw bytes rather than
+encoded natively.
 
 ## Prepare deterministic targets
 
@@ -76,6 +106,16 @@ export BREEZE_VALIDATION_MANIFEST=/data/validation.jsonl
 export BREEZE_CACHE_ROOT=/runs/cache-v1
 
 bash scripts/prepare_cache.sh --train-limit 1024 --validation-limit 128
+```
+
+For multi-speaker data with speaker-disjoint validation:
+
+```bash
+bash scripts/prepare_cache.sh \
+  --speaker-disjoint-validation \
+  --source-weights "nepali-corpus=2.0,singapore=1.0" \
+  --train-limit 1024 \
+  --validation-limit 128
 ```
 
 The cache stores model-ready tensors and a receipt containing hashes and source
@@ -93,6 +133,11 @@ bash scripts/run_lora.sh \
   --learning-rate 2e-4 \
   --save-every 250
 ```
+
+To also adapt text-encoder modules, pass `--lora-text-encoder` with
+`--lora-text-encoder-targets` (comma-separated module-name substrings found in
+`named_modules`, e.g. `layers.0.self_attn.q_proj`). The adapter release manifest
+records these targets so inference reload applies the identical target set.
 
 Resume by using a new output root and passing the prior checkpoint explicitly:
 
@@ -154,6 +199,10 @@ bash scripts/run_full_sft.sh \
   --save-every 250
 ```
 
+To train the text encoder (full SFT) in addition to the synthesis families, pass
+`--train-text-encoder` with `--text-encoder-lr-multiplier` (default 1.0). The
+codec remains frozen regardless. Checkpoints record which families were trained.
+
 See [training details](docs/TRAINING.md) before choosing an optimizer or copying
 one of the included sweep plans.
 
@@ -163,11 +212,18 @@ Do not choose a checkpoint from training loss alone. The repository supports:
 
 - validation-based checkpoint selection;
 - matched base, LoRA, and full-SFT generation;
-- ASR word-error diagnostics;
+- ASR word-error and character-error diagnostics;
 - ECAPA speaker-similarity diagnostics;
 - pitch, energy, pause, and duration diagnostics;
 - bootstrap confidence intervals; and
 - blind listening packs with a mode-`0600` private key.
+
+ASR is configurable: backend, model, language, device, compute type, and text
+normalization (`ascii` or `unicode`). The default (faster-whisper `large-v3`,
+`language=en`) is tuned for English and is **not validated for Nepali/Devanagari**
+— this is flagged explicitly on startup and per-sample. For Nepali targets use
+`--text-normalization unicode` and a Nepali-capable ASR model/language. WER and
+CER are both reported.
 
 See [evaluation](docs/EVALUATION.md) for the evaluation sequence and what each
 measurement does not prove.
