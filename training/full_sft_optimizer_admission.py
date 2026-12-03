@@ -42,6 +42,7 @@ def parse_args() -> argparse.Namespace:
 
 def optimizer_args(configuration: dict[str, Any]) -> SimpleNamespace:
     multipliers = configuration["lr_multipliers"]
+    train_text_encoder = bool(configuration.get("train_text_encoder", False))
     return SimpleNamespace(
         optimizer=configuration["optimizer"],
         weight_decay=float(configuration["weight_decay"]),
@@ -49,6 +50,10 @@ def optimizer_args(configuration: dict[str, Any]) -> SimpleNamespace:
         depth_decoder_lr_multiplier=float(multipliers["depth_decoder"]),
         text_projection_lr_multiplier=float(multipliers["text_projection"]),
         other_synthesis_lr_multiplier=float(multipliers["other_synthesis"]),
+        train_text_encoder=train_text_encoder,
+        text_encoder_lr_multiplier=float(
+            configuration.get("text_encoder_lr_multiplier", 1.0)
+        ),
     )
 
 

@@ -24,7 +24,7 @@ from training.lora import (
 )
 from training.lora_study import gradient_receipt, loss_receipt
 from training.model_loading import load_training_model
-from training.real_data import sha256_file
+from training.real_data import parse_source_weights, sha256_file, weighted_example_index
 
 VARIANT = "backbone_depth_projection"
 _STOP_REQUESTED = False
@@ -54,6 +54,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-gradient-norm", type=float, default=1.0)
     parser.add_argument("--stop-after-step", type=int)
+    parser.add_argument(
+        "--lora-text-encoder",
+        action="store_true",
+        default=False,
+        help="also apply LoRA to text-encoder linear modules matching --lora-text-encoder-targets",
+    )
+    parser.add_argument(
+        "--lora-text-encoder-targets",
+        type=str,
+        default="",
+        help="comma-separated module-name substrings; any text_encoder module whose name "
+        "contains one of these is adapted (e.g. 'layers.0.self_attn.q_proj')",
+    )
+    parser.add_argument(
+        "--source-weights",
+        type=str,
+        default="",
+        help="per-source training sampling weights as name=weight,name=weight; "
+        "empty means uniform sampling (identical to legacy behaviour)",
+    )
     return parser.parse_args()
 
 
@@ -210,6 +230,11 @@ def run_configuration(
         "validation_examples": args.validation_examples,
         "seed": args.seed,
         "max_gradient_norm": args.max_gradient_norm,
+        "lora_text_encoder": args.lora_text_encoder,
+        "lora_text_encoder_targets": args.lora_text_encoder_targets.split(",")
+        if args.lora_text_encoder_targets
+        else [],
+        "source_weights": parse_source_weights(args.source_weights),
         "cache_receipt_sha256": sha256_file(args.cache_root / "cache-receipt.json"),
         "train_manifest_sha256": cache_receipt["source"]["train_manifest_sha256"],
         "validation_manifest_sha256": cache_receipt["source"][
@@ -235,6 +260,10 @@ def main() -> int:
     signal.signal(signal.SIGINT, _request_stop)
 
     cache_receipt, train_paths, validation_paths = load_cache(args.cache_root)
+    train_sources = [
+        row.get("source", "default") for row in cache_receipt["splits"]["train"]
+    ]
+    source_weights = parse_source_weights(args.source_weights)
     configuration = run_configuration(args, cache_receipt)
     source_root = Path(__file__).resolve().parents[1]
     revision = subprocess.check_output(
@@ -265,12 +294,18 @@ def main() -> int:
 
     model = load_training_model(args.model_root, device=args.device)
     model.gradient_checkpointing_enable()
+    text_encoder_targets: tuple[str, ...] = ()
+    if args.lora_text_encoder:
+        text_encoder_targets = tuple(
+            part for part in args.lora_text_encoder_targets.split(",") if part
+        )
     families = inject_lora(
         model,
         variant=VARIANT,
         rank=args.rank,
         alpha=args.alpha,
         seed=args.seed,
+        text_encoder_targets=text_encoder_targets,
     )
     parameters = trainable_parameter_receipt(model, families)
     optimizer = torch.optim.AdamW(
@@ -335,9 +370,15 @@ def main() -> int:
         optimizer.zero_grad(set_to_none=True)
         accumulated = {"total": 0.0, "backbone": 0.0, "depth_decoder": 0.0}
         for _ in range(args.gradient_accumulation):
-            path = train_paths[
-                example_index(micro_step, len(train_paths), seed=args.seed)
-            ]
+            if source_weights:
+                example_idx = weighted_example_index(
+                    micro_step, train_sources, source_weights, args.seed
+                )
+            else:
+                example_idx = example_index(
+                    micro_step, len(train_paths), seed=args.seed
+                )
+            path = train_paths[example_idx]
             outputs = model(
                 **move_example(path, args.device), use_cache=False, return_dict=True
             )

@@ -21,7 +21,7 @@ from training.full_sft_smoke import (
     parameter_inventory,
 )
 from training.model_loading import load_tokenizer, load_training_model
-from training.real_data import sha256_file
+from training.real_data import parse_source_weights, sha256_file, weighted_example_index
 from training.real_lora import (
     atomic_write_json,
     example_index,
@@ -87,6 +87,25 @@ def parse_args() -> argparse.Namespace:
         default="interval",
     )
     parser.add_argument(
+        "--train-text-encoder",
+        action="store_true",
+        default=False,
+        help="train the text encoder in addition to the standard full-SFT families",
+    )
+    parser.add_argument(
+        "--text-encoder-lr-multiplier",
+        type=float,
+        default=1.0,
+        help="learning-rate multiplier applied to the text encoder family",
+    )
+    parser.add_argument(
+        "--source-weights",
+        type=str,
+        default="",
+        help="per-source training sampling weights as name=weight,name=weight; "
+        "empty means uniform sampling (identical to legacy behaviour)",
+    )
+    parser.add_argument(
         "--validation-every",
         type=int,
         default=0,
@@ -96,12 +115,17 @@ def parse_args() -> argparse.Namespace:
 
 
 def family_lr_multipliers(args: argparse.Namespace) -> dict[str, float]:
-    return {
+    multipliers = {
         "backbone": float(args.backbone_lr_multiplier),
         "depth_decoder": float(args.depth_decoder_lr_multiplier),
         "text_projection": float(args.text_projection_lr_multiplier),
         "other_synthesis": float(args.other_synthesis_lr_multiplier),
     }
+    if getattr(args, "train_text_encoder", False):
+        multipliers["text_encoder"] = float(
+            getattr(args, "text_encoder_lr_multiplier", 1.0)
+        )
+    return multipliers
 
 
 def schedule_horizon_steps(args: argparse.Namespace) -> int:
@@ -219,9 +243,10 @@ class AdafactorOptimizer:
         *,
         weight_decay: float,
         lr_multipliers: dict[str, float],
+        trainable_families: tuple[str, ...] = TRAINABLE_FAMILIES,
     ) -> None:
         grouped: dict[str, list[torch.nn.Parameter]] = {
-            family: [] for family in TRAINABLE_FAMILIES
+            family: [] for family in trainable_families
         }
         for name, parameter in named_parameters:
             if parameter.requires_grad:
@@ -270,7 +295,9 @@ class AdafactorOptimizer:
 
 
 def build_optimizer(
-    args: argparse.Namespace, model: torch.nn.Module
+    args: argparse.Namespace,
+    model: torch.nn.Module,
+    trainable_families: tuple[str, ...] = TRAINABLE_FAMILIES,
 ) -> FP32MasterSGD | AdafactorOptimizer:
     multipliers = family_lr_multipliers(args)
     if args.optimizer == "fp32_master_sgd":
@@ -284,6 +311,7 @@ def build_optimizer(
             model.named_parameters(),
             weight_decay=args.weight_decay,
             lr_multipliers=multipliers,
+            trainable_families=trainable_families,
         )
     raise ValueError(f"unsupported optimizer: {args.optimizer}")
 
@@ -407,12 +435,19 @@ def save_model_export(
 
 
 def run_configuration(
-    args: argparse.Namespace, cache_receipt: dict[str, Any]
+    args: argparse.Namespace,
+    cache_receipt: dict[str, Any],
+    trainable_families: tuple[str, ...] = TRAINABLE_FAMILIES,
+    frozen_families: tuple[str, ...] = INTENTIONALLY_FROZEN_FAMILIES,
+    source_weights: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     return {
         "adaptation": "full_sft",
         "trainable_scope": "all released synthesis parameters",
-        "intentional_frozen_families": list(INTENTIONALLY_FROZEN_FAMILIES),
+        "intentional_frozen_families": list(frozen_families),
+        "train_text_encoder": bool(args.train_text_encoder),
+        "text_encoder_lr_multiplier": float(args.text_encoder_lr_multiplier),
+        "source_weights": dict(source_weights or {}),
         "optimizer": args.optimizer,
         "max_steps": args.max_steps,
         "gradient_accumulation": args.gradient_accumulation,
@@ -470,8 +505,26 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
 
+    trainable_families = list(TRAINABLE_FAMILIES)
+    frozen_families = list(INTENTIONALLY_FROZEN_FAMILIES)
+    if args.train_text_encoder:
+        trainable_families.append("text_encoder")
+        frozen_families = [family for family in frozen_families if family != "text_encoder"]
+    trainable_families = tuple(trainable_families)
+    frozen_families = tuple(frozen_families)
+
     cache_receipt, train_paths, validation_paths = load_cache(args.cache_root)
-    configuration = run_configuration(args, cache_receipt)
+    train_sources = [
+        row.get("source", "default") for row in cache_receipt["splits"]["train"]
+    ]
+    source_weights = parse_source_weights(args.source_weights)
+    configuration = run_configuration(
+        args,
+        cache_receipt,
+        trainable_families=trainable_families,
+        frozen_families=frozen_families,
+        source_weights=source_weights,
+    )
     source_root = Path(__file__).resolve().parents[1]
     revision = subprocess.check_output(
         ["git", "-C", str(source_root), "rev-parse", "HEAD"], text=True
@@ -509,18 +562,20 @@ def main() -> int:
             raise RuntimeError("resume checkpoint role hashes do not match")
         verify_model_role(args.resume_checkpoint)
 
-    model = load_training_model(model_source, device=args.device)
+    model = load_training_model(
+        model_source, device=args.device, train_text_encoder=args.train_text_encoder
+    )
     model.gradient_checkpointing_enable()
     inventory = parameter_inventory(model)
-    for family in TRAINABLE_FAMILIES:
+    for family in trainable_families:
         row = inventory.get(family, {})
         if row.get("trainable", 0) == 0:
             raise RuntimeError(f"required full-SFT family is not trainable: {family}")
-    for family in INTENTIONALLY_FROZEN_FAMILIES:
+    for family in frozen_families:
         if inventory.get(family, {}).get("trainable", 0) != 0:
             raise RuntimeError(f"expected frozen family became trainable: {family}")
 
-    optimizer = build_optimizer(args, model)
+    optimizer = build_optimizer(args, model, trainable_families=trainable_families)
     global_step = 0
     micro_step = 0
     history: list[dict[str, Any]] = []
@@ -563,9 +618,15 @@ def main() -> int:
         model.zero_grad(set_to_none=True)
         accumulated = {"total": 0.0, "backbone": 0.0, "depth_decoder": 0.0}
         for _ in range(args.gradient_accumulation):
-            path = train_paths[
-                example_index(micro_step, len(train_paths), seed=args.seed)
-            ]
+            if source_weights:
+                example_idx = weighted_example_index(
+                    micro_step, train_sources, source_weights, args.seed
+                )
+            else:
+                example_idx = example_index(
+                    micro_step, len(train_paths), seed=args.seed
+                )
+            path = train_paths[example_idx]
             outputs = model(
                 **move_example(path, args.device), use_cache=False, return_dict=True
             )

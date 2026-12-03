@@ -173,6 +173,12 @@ def build_lora(args: argparse.Namespace) -> None:
             "seed": 42,
         },
     }
+    if getattr(args, "lora_text_encoder_targets", ""):
+        manifest["lora"]["text_encoder_targets"] = [
+            target
+            for target in args.lora_text_encoder_targets.split(",")
+            if target
+        ]
     write_json(partial / "adapter_config.json", manifest)
     provenance = json.loads(args.provenance.read_text())
     provenance["artifact"] = {
@@ -262,6 +268,12 @@ def parse_args() -> argparse.Namespace:
     lora.add_argument("--adapter", type=Path, required=True)
     lora.add_argument("--adapter-sha256", required=True)
     lora.add_argument("--base-model-root", type=Path, required=True)
+    lora.add_argument(
+        "--lora-text-encoder-targets",
+        type=str,
+        default="",
+        help="comma-separated text-encoder module-name substrings to adapt",
+    )
     lora.set_defaults(run=build_lora)
     full = subparsers.add_parser("full-sft")
     common(full)

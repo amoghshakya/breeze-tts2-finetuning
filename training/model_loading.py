@@ -47,8 +47,17 @@ def load_training_model(
     model_root: str | Path,
     *,
     device: str,
+    train_text_encoder: bool = False,
 ) -> BreezeForConditionalGeneration:
     config = load_eager_config(model_root)
+    if train_text_encoder:
+        text_encoder_config = getattr(config, "text_encoder_config", None)
+        if text_encoder_config is None:
+            raise ValueError(
+                "train_text_encoder requested but the model config has no "
+                "text_encoder_config; cannot train a text encoder that does not exist"
+            )
+        text_encoder_config.requires_grad = True
     model = BreezeForConditionalGeneration.from_pretrained(
         model_root,
         config=config,

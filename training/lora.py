@@ -105,7 +105,9 @@ class LoRALinear(nn.Module):
         return merged
 
 
-def target_family(module_name: str, variant: str) -> str | None:
+def target_family(
+    module_name: str, variant: str, text_encoder_targets: tuple[str, ...] = ()
+) -> str | None:
     if variant not in VARIANTS:
         raise ValueError(f"unsupported LoRA variant: {variant}")
     if module_name.startswith("backbone_model.layers.") and module_name.endswith(
@@ -120,6 +122,10 @@ def target_family(module_name: str, variant: str) -> str | None:
         return "depth_decoder"
     if variant == "backbone_depth_projection":
         return PROJECTION_TARGETS.get(module_name)
+    if text_encoder_targets and module_name.startswith("text_encoder."):
+        for target in text_encoder_targets:
+            if target in module_name:
+                return "text_encoder"
     return None
 
 
@@ -141,13 +147,14 @@ def inject_lora(
     rank: int,
     alpha: float,
     seed: int,
+    text_encoder_targets: tuple[str, ...] = (),
 ) -> dict[str, str]:
     for parameter in model.parameters():
         parameter.requires_grad = False
 
     targets: list[tuple[str, nn.Linear, str]] = []
     for name, module in model.named_modules():
-        family = target_family(name, variant)
+        family = target_family(name, variant, text_encoder_targets)
         if family is not None:
             if not isinstance(module, nn.Linear):
                 raise TypeError(f"LoRA target is not linear: {name}")

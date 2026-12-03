@@ -26,6 +26,7 @@ class AdapterManifest:
     rank: int
     alpha: float
     seed: int
+    text_encoder_targets: tuple[str, ...]
 
 
 def sha256_file(path: Path) -> str:
@@ -72,6 +73,9 @@ def load_adapter_manifest(adapter_root: Path) -> AdapterManifest:
         rank=int(lora["rank"]),
         alpha=float(lora["alpha"]),
         seed=int(lora["seed"]),
+        text_encoder_targets=tuple(
+            str(target) for target in lora.get("text_encoder_targets", [])
+        ),
     )
 
 
@@ -132,6 +136,7 @@ def apply_adapter(
         rank=manifest.rank,
         alpha=manifest.alpha,
         seed=manifest.seed,
+        text_encoder_targets=manifest.text_encoder_targets,
     )
     load_adapter(model, adapter_path)
     model.eval()
