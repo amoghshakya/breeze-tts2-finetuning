@@ -9,6 +9,12 @@ from breeze_infer.templates import _prepare_one
 
 IGNORE_INDEX = -100
 
+# Default neutral instructions per language
+NEUTRAL_INSTRUCTIONS = {
+    "ne": "स्पष्ट र स्वाभाविक रूपमा बोल्नुहोस्।",
+    "en": "Speak clearly and naturally.",
+}
+
 
 def normalize_audio_tokens(audio_tokens: torch.Tensor) -> torch.Tensor:
     """Normalize discrete codec IDs to the dtype required by embedding and labels."""
@@ -55,37 +61,31 @@ def make_supervised_labels(input_ids: torch.Tensor, model_config: Any) -> torch.
     return labels
 
 
-def build_supervised_example(
+def _speaker_prefix(speaker: str) -> str:
+    """Format speaker token: [S0], [S1], etc."""
+    if speaker.startswith("["):
+        return speaker
+    return f"[{speaker}]"
+
+
+def _build_example_from_segments(
     tokenizer: Any,
     audio_tokenizer: Any,
     model_config: Any,
     *,
-    audio_path: str | Path,
-    transcript: str,
-    speaker: str = "S0",
+    segments: list[dict[str, Any]],
+    target_audio_path: str | Path,
 ) -> dict[str, torch.Tensor]:
-    """Create one teacher-forced text-to-audio example from an exact transcript."""
+    """Shared logic: prepare from segments, attach target audio as labels."""
+    target_audio_path = Path(target_audio_path)
+    if not target_audio_path.is_file():
+        raise FileNotFoundError(target_audio_path)
 
-    audio_path = Path(audio_path)
-    if not audio_path.is_file():
-        raise FileNotFoundError(audio_path)
-    transcript = transcript.strip()
-    if not transcript:
-        raise ValueError("transcript must not be empty")
-
-    prefix = speaker if speaker.startswith("[") else f"[{speaker}]"
     prepared = _prepare_one(
         tokenizer,
         audio_tokenizer,
         model_config,
-        [
-            {"type": "text", "text": f"{prefix}{transcript}"},
-            {
-                "type": "audio",
-                "audio_path": str(audio_path),
-                "append_eos": True,
-            },
-        ],
+        segments,
     )
 
     input_ids = prepared["input_ids"]
@@ -112,6 +112,132 @@ def build_supervised_example(
         "input_values": audio_tokens.cpu(),
         "labels": labels.cpu(),
     }
+
+
+def build_tts_plain_example(
+    tokenizer: Any,
+    audio_tokenizer: Any,
+    model_config: Any,
+    *,
+    audio_path: str | Path,
+    transcript: str,
+    speaker: str = "S0",
+) -> dict[str, torch.Tensor]:
+    """tts_plain: [S0] + target_text + target_audio"""
+    transcript = transcript.strip()
+    if not transcript:
+        raise ValueError("transcript must not be empty")
+    prefix = _speaker_prefix(speaker)
+    segments = [
+        {"type": "text", "text": f"{prefix}{transcript}"},
+        {"type": "audio", "audio_path": str(audio_path), "append_eos": True},
+    ]
+    return _build_example_from_segments(
+        tokenizer, audio_tokenizer, model_config, segments=segments, target_audio_path=audio_path
+    )
+
+
+def build_tts_instruction_example(
+    tokenizer: Any,
+    audio_tokenizer: Any,
+    model_config: Any,
+    *,
+    audio_path: str | Path,
+    transcript: str,
+    speaker: str = "S0",
+    instruction: str,
+) -> dict[str, torch.Tensor]:
+    """tts_instruction: [S0] + <ins_bos> + instruction + <ins_eos> + target_text + target_audio"""
+    transcript = transcript.strip()
+    if not transcript:
+        raise ValueError("transcript must not be empty")
+    instruction = instruction.strip()
+    if not instruction:
+        raise ValueError("instruction must not be empty")
+    prefix = _speaker_prefix(speaker)
+    from breeze_infer.templates import INSTRUCTION_BOS, INSTRUCTION_EOS
+    segments = [
+        {"type": "text", "text": f"{prefix}{INSTRUCTION_BOS}{instruction}{INSTRUCTION_EOS}{transcript}"},
+        {"type": "audio", "audio_path": str(audio_path), "append_eos": True},
+    ]
+    return _build_example_from_segments(
+        tokenizer, audio_tokenizer, model_config, segments=segments, target_audio_path=audio_path
+    )
+
+
+def build_ref_clone_tata_example(
+    tokenizer: Any,
+    audio_tokenizer: Any,
+    model_config: Any,
+    *,
+    audio_path: str | Path,
+    transcript: str,
+    speaker: str = "S0",
+    ref_audio_path: str | Path,
+    ref_text: str,
+) -> dict[str, torch.Tensor]:
+    """ref_clone_tata: [S0] + ref_text + ref_audio + [S0] + target_text + target_audio"""
+    transcript = transcript.strip()
+    if not transcript:
+        raise ValueError("transcript must not be empty")
+    ref_text = ref_text.strip()
+    if not ref_text:
+        raise ValueError("ref_text must not be empty")
+    ref_audio_path = Path(ref_audio_path)
+    if not ref_audio_path.is_file():
+        raise FileNotFoundError(ref_audio_path)
+    prefix = _speaker_prefix(speaker)
+    segments = [
+        {"type": "text", "text": f"{prefix}{ref_text}"},
+        {"type": "audio", "audio_path": str(ref_audio_path), "append_eos": True},
+        {"type": "text", "text": f"{prefix}{transcript}"},
+        {"type": "audio", "audio_path": str(audio_path), "append_eos": True},
+    ]
+    return _build_example_from_segments(
+        tokenizer, audio_tokenizer, model_config, segments=segments, target_audio_path=audio_path
+    )
+
+
+def build_ref_edit_tata_example(
+    tokenizer: Any,
+    audio_tokenizer: Any,
+    model_config: Any,
+    *,
+    audio_path: str | Path,
+    transcript: str,
+    speaker: str = "S0",
+    ref_audio_path: str | Path,
+    ref_text: str,
+    instruction: str,
+) -> dict[str, torch.Tensor]:
+    """ref_edit_tata: [S0] + ref_text + ref_audio + [S0] + <ins_bos> + instruction + <ins_eos> + target_text + target_audio"""
+    transcript = transcript.strip()
+    if not transcript:
+        raise ValueError("transcript must not be empty")
+    ref_text = ref_text.strip()
+    if not ref_text:
+        raise ValueError("ref_text must not be empty")
+    instruction = instruction.strip()
+    if not instruction:
+        raise ValueError("instruction must not be empty")
+    ref_audio_path = Path(ref_audio_path)
+    if not ref_audio_path.is_file():
+        raise FileNotFoundError(ref_audio_path)
+    prefix = _speaker_prefix(speaker)
+    from breeze_infer.templates import INSTRUCTION_BOS, INSTRUCTION_EOS
+    segments = [
+        {"type": "text", "text": f"{prefix}{ref_text}"},
+        {"type": "audio", "audio_path": str(ref_audio_path), "append_eos": True},
+        {"type": "text", "text": f"{prefix}{INSTRUCTION_BOS}{instruction}{INSTRUCTION_EOS}{transcript}"},
+        {"type": "audio", "audio_path": str(audio_path), "append_eos": True},
+    ]
+    return _build_example_from_segments(
+        tokenizer, audio_tokenizer, model_config, segments=segments, target_audio_path=audio_path
+    )
+
+
+# Backward-compatible alias
+build_supervised_example = build_tts_plain_example
 
 
 def example_summary(

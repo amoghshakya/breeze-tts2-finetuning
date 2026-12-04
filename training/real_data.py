@@ -13,7 +13,14 @@ from typing import Any
 import torch
 
 from training.model_loading import load_eager_config, load_tokenizer
-from training.supervised_example import build_supervised_example, example_summary
+from training.supervised_example import (
+    NEUTRAL_INSTRUCTIONS,
+    build_ref_clone_tata_example,
+    build_ref_edit_tata_example,
+    build_supervised_example,
+    build_tts_instruction_example,
+    example_summary,
+)
 
 
 @dataclass(frozen=True)
@@ -23,6 +30,18 @@ class ManifestRow:
     text: str
     speaker: str = "S0"
     source: str = "default"
+
+
+# Default prompt-type mix for multi-speaker voice cloning training
+DEFAULT_PROMPT_MIX = {
+    "ref_edit_tata": 0.75,
+    "ref_clone_tata": 0.10,
+    "tts_instruction": 0.10,
+    "tts_plain": 0.05,
+}
+
+# Speaker IDs that should never be used as reference sources (fallback/unassigned)
+EXCLUDED_REF_SPEAKERS = {"S0", "unassigned", "unknown", "diarization_fallback"}
 
 
 def sha256_file(path: Path) -> str:
@@ -149,6 +168,93 @@ def weighted_example_index(
     return source_rows[micro_step % len(source_rows)]
 
 
+def parse_prompt_mix(value: str) -> dict[str, float]:
+    """Parse a ``type=weight,type=weight`` string into prompt-type sampling weights.
+
+    Returns an empty dict when ``value`` is empty, which callers treat as
+    the DEFAULT_PROMPT_MIX.
+    """
+    weights: dict[str, float] = {}
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"prompt mix weight must be type=weight: {part!r}")
+        name, weight = part.split("=", 1)
+        weights[name.strip()] = float(weight.strip())
+    return weights
+
+
+def build_ref_pool(rows: list[ManifestRow]) -> dict[str, list[ManifestRow]]:
+    """Group train rows by speaker for reference sampling.
+
+    Excludes speakers in EXCLUDED_REF_SPEAKERS from being used as references.
+    """
+    pool: dict[str, list[ManifestRow]] = {}
+    for row in rows:
+        if row.speaker in EXCLUDED_REF_SPEAKERS:
+            continue
+        pool.setdefault(row.speaker, []).append(row)
+    return pool
+
+
+def sample_ref_row(
+    ref_pool: dict[str, list[ManifestRow]],
+    speaker: str,
+    target_audio: Path,
+    *,
+    seed: int,
+    micro_step: int,
+) -> ManifestRow | None:
+    """Sample a reference row for the given speaker.
+
+    Returns a row with the same speaker but different audio file.
+    Returns None if no suitable reference exists (e.g., single-utterance speaker).
+    """
+    candidates = ref_pool.get(speaker, [])
+    if not candidates:
+        return None
+    # Filter out the target audio itself (no self-reference)
+    candidates = [r for r in candidates if r.audio != target_audio]
+    if not candidates:
+        return None
+    # Deterministic selection
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(seed + micro_step + 1000000)
+    idx = int(torch.randint(len(candidates), (1,), generator=generator).item())
+    return candidates[idx]
+
+
+def sample_prompt_type(
+    prompt_mix: dict[str, float],
+    *,
+    seed: int,
+    micro_step: int,
+) -> str:
+    """Sample a prompt type according to the configured mix weights."""
+    if not prompt_mix:
+        prompt_mix = DEFAULT_PROMPT_MIX
+    types = sorted(prompt_mix)
+    weights = torch.tensor([float(prompt_mix[t]) for t in types], dtype=torch.float64)
+    probs = weights / weights.sum()
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(seed + micro_step + 2000000)
+    idx = int(torch.multinomial(probs, 1, generator=generator).item())
+    return types[idx]
+
+
+def get_neutral_instruction(source: str) -> str:
+    """Get the neutral instruction for a source's language.
+
+    Heuristic: if source contains 'ne' or 'nepali', use Nepali; else English.
+    """
+    src_lower = source.lower()
+    if "ne" in src_lower or "nepali" in src_lower:
+        return NEUTRAL_INSTRUCTIONS["ne"]
+    return NEUTRAL_INSTRUCTIONS["en"]
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build a deterministic Breeze supervised-example cache"
@@ -173,6 +279,13 @@ def parse_args() -> argparse.Namespace:
         help="per-source training sampling weights as name=weight,name=weight; "
         "empty means uniform sampling (identical to legacy behaviour)",
     )
+    parser.add_argument(
+        "--prompt-mix",
+        type=str,
+        default="",
+        help="prompt-type sampling weights as type=weight,type=weight; "
+        "empty means default multi-condition mix (ref_edit_tata=0.75,ref_clone_tata=0.10,tts_instruction=0.10,tts_plain=0.05)",
+    )
     parser.add_argument("--device", default="cuda:0")
     return parser.parse_args()
 
@@ -185,34 +298,130 @@ def build_split(
     tokenizer: Any,
     audio_tokenizer: Any,
     config: Any,
+    prompt_mix: dict[str, float] | None = None,
+    seed: int = 42,
+    ref_pool: dict[str, list[ManifestRow]] | None = None,
 ) -> list[dict[str, Any]]:
     split_root = output_root / split
     split_root.mkdir(parents=True, exist_ok=False)
     receipt_rows: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
-        example = build_supervised_example(
-            tokenizer,
-            audio_tokenizer,
-            config,
-            audio_path=row.audio,
-            transcript=row.text,
-            speaker=row.speaker,
-        )
+        prompt_type = sample_prompt_type(prompt_mix or {}, seed=seed, micro_step=index)
+        instruction = get_neutral_instruction(row.source)
+
+        if prompt_type == "tts_plain":
+            example = build_supervised_example(
+                tokenizer,
+                audio_tokenizer,
+                config,
+                audio_path=row.audio,
+                transcript=row.text,
+                speaker=row.speaker,
+            )
+            ref_info = None
+
+        elif prompt_type == "tts_instruction":
+            example = build_tts_instruction_example(
+                tokenizer,
+                audio_tokenizer,
+                config,
+                audio_path=row.audio,
+                transcript=row.text,
+                speaker=row.speaker,
+                instruction=instruction,
+            )
+            ref_info = None
+
+        elif prompt_type == "ref_clone_tata":
+            ref_row = None
+            if ref_pool is not None:
+                ref_row = sample_ref_row(ref_pool, row.speaker, row.audio, seed=seed, micro_step=index)
+            if ref_row is None:
+                # Fallback to tts_plain if no reference available
+                example = build_supervised_example(
+                    tokenizer,
+                    audio_tokenizer,
+                    config,
+                    audio_path=row.audio,
+                    transcript=row.text,
+                    speaker=row.speaker,
+                )
+                prompt_type = "tts_plain_fallback"
+                ref_info = None
+            else:
+                example = build_ref_clone_tata_example(
+                    tokenizer,
+                    audio_tokenizer,
+                    config,
+                    audio_path=row.audio,
+                    transcript=row.text,
+                    speaker=row.speaker,
+                    ref_audio_path=ref_row.audio,
+                    ref_text=ref_row.text,
+                )
+                ref_info = {
+                    "ref_manifest_line": ref_row.line_number,
+                    "ref_audio": str(ref_row.audio),
+                    "ref_text": ref_row.text,
+                }
+
+        elif prompt_type == "ref_edit_tata":
+            ref_row = None
+            if ref_pool is not None:
+                ref_row = sample_ref_row(ref_pool, row.speaker, row.audio, seed=seed, micro_step=index)
+            if ref_row is None:
+                # Fallback to tts_instruction if no reference available
+                example = build_tts_instruction_example(
+                    tokenizer,
+                    audio_tokenizer,
+                    config,
+                    audio_path=row.audio,
+                    transcript=row.text,
+                    speaker=row.speaker,
+                    instruction=instruction,
+                )
+                prompt_type = "tts_instruction_fallback"
+                ref_info = None
+            else:
+                example = build_ref_edit_tata_example(
+                    tokenizer,
+                    audio_tokenizer,
+                    config,
+                    audio_path=row.audio,
+                    transcript=row.text,
+                    speaker=row.speaker,
+                    ref_audio_path=ref_row.audio,
+                    ref_text=ref_row.text,
+                    instruction=instruction,
+                )
+                ref_info = {
+                    "ref_manifest_line": ref_row.line_number,
+                    "ref_audio": str(ref_row.audio),
+                    "ref_text": ref_row.text,
+                }
+
+        else:
+            raise ValueError(f"Unknown prompt type: {prompt_type}")
+
         artifact = split_root / f"{index:06d}.pt"
         torch.save(example, artifact)
-        receipt_rows.append(
-            {
-                "index": index,
-                "manifest_line": row.line_number,
-                "artifact": str(artifact.relative_to(output_root)),
-                "audio": str(row.audio),
-                "audio_sha256": sha256_file(row.audio),
-                "transcript_sha256": hashlib.sha256(row.text.encode()).hexdigest(),
-                "speaker": row.speaker,
-                "source": row.source,
-                "example": example_summary(example, config),
-            }
-        )
+        receipt_row: dict[str, Any] = {
+            "index": index,
+            "manifest_line": row.line_number,
+            "artifact": str(artifact.relative_to(output_root)),
+            "audio": str(row.audio),
+            "audio_sha256": sha256_file(row.audio),
+            "transcript_sha256": hashlib.sha256(row.text.encode()).hexdigest(),
+            "speaker": row.speaker,
+            "source": row.source,
+            "prompt_type": prompt_type,
+            "instruction": instruction if prompt_type in ("tts_instruction", "ref_edit_tata") else None,
+            "example": example_summary(example, config),
+        }
+        if ref_info:
+            receipt_row.update(ref_info)
+        receipt_rows.append(receipt_row)
+
         if (index + 1) % 100 == 0 or index + 1 == len(rows):
             print(f"{split}: prepared {index + 1}/{len(rows)}", flush=True)
     return receipt_rows
@@ -243,6 +452,7 @@ def main() -> int:
     train_rows = read_manifest(args.train_manifest)
     validation_rows = read_manifest(args.validation_manifest)
     source_weights = parse_source_weights(args.source_weights)
+    prompt_mix = parse_prompt_mix(args.prompt_mix)
 
     if args.speaker_disjoint_validation:
         train_rows, validation_rows = select_rows_speaker_disjoint(
@@ -262,6 +472,9 @@ def main() -> int:
             seed=args.seed + 1,
         )
 
+    # Build reference pool from train rows (after selection) for cross-clip sampling
+    ref_pool = build_ref_pool(train_rows)
+
     started_at = time.time()
     torch.cuda.set_device(args.device)
     config = load_eager_config(args.model_root)
@@ -279,6 +492,9 @@ def main() -> int:
             tokenizer=tokenizer,
             audio_tokenizer=audio_tokenizer,
             config=config,
+            prompt_mix=prompt_mix,
+            seed=args.seed,
+            ref_pool=ref_pool,
         ),
         "validation": build_split(
             split="validation",
@@ -287,6 +503,9 @@ def main() -> int:
             tokenizer=tokenizer,
             audio_tokenizer=audio_tokenizer,
             config=config,
+            prompt_mix={"tts_plain": 1.0},  # validation uses plain tts_plain only (no ref sampling)
+            seed=args.seed + 1,
+            ref_pool=None,
         ),
     }
     del audio_tokenizer
@@ -311,6 +530,7 @@ def main() -> int:
             "validation_limit": args.validation_limit,
             "speaker_disjoint_validation": args.speaker_disjoint_validation,
             "source_weights": source_weights,
+            "prompt_mix": prompt_mix if prompt_mix else DEFAULT_PROMPT_MIX,
         },
         "splits": splits,
         "runtime": {

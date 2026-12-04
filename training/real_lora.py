@@ -65,7 +65,8 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="",
         help="comma-separated module-name substrings; any text_encoder module whose name "
-        "contains one of these is adapted (e.g. 'layers.0.self_attn.q_proj')",
+        "contains one of these is adapted (e.g. 'self_attn.q_proj,self_attn.k_proj,self_attn.v_proj,"
+        "self_attn.o_proj,mlp.gate_proj,mlp.up_proj,mlp.down_proj' to adapt all 26 layers)",
     )
     parser.add_argument(
         "--source-weights",

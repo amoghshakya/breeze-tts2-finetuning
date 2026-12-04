@@ -105,12 +105,34 @@ def _ref_edit_tata_dual_branches(request: Request) -> dict[str, list[Segment]]:
     }
 
 
+def _tts_plain_negative_segments(request: Request) -> list[Segment]:
+    # tts_plain has no negative branch; CFG not used for plain TTS
+    return []
+
+
+def _ref_clone_tata_negative_segments(request: Request) -> list[Segment]:
+    # ref_clone_tata negative is tts_plain (no reference audio)
+    return _tts_plain_segments(request)
+
+
 TEMPLATES: dict[str, TemplateSpec] = {
+    "tts_plain": TemplateSpec(
+        name="tts_plain",
+        required_fields=("text",),
+        build_segments=_tts_plain_segments,
+        build_negative_segments=_tts_plain_negative_segments,
+    ),
     "tts_instruction": TemplateSpec(
         name="tts_instruction",
         required_fields=("text", "instruction"),
         build_segments=_tts_instruction_segments,
         build_negative_segments=_tts_instruction_negative_segments,
+    ),
+    "ref_clone_tata": TemplateSpec(
+        name="ref_clone_tata",
+        required_fields=("text", "ref_audio_path", "ref_text"),
+        build_segments=_ref_clone_tata_segments,
+        build_negative_segments=_ref_clone_tata_negative_segments,
     ),
     "ref_edit_tata": TemplateSpec(
         name="ref_edit_tata",

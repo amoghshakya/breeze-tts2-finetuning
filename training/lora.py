@@ -120,12 +120,12 @@ def target_family(
         and module_name.endswith(TRANSFORMER_LINEAR_SUFFIXES)
     ):
         return "depth_decoder"
-    if variant == "backbone_depth_projection":
-        return PROJECTION_TARGETS.get(module_name)
     if text_encoder_targets and module_name.startswith("text_encoder."):
         for target in text_encoder_targets:
             if target in module_name:
                 return "text_encoder"
+    if variant == "backbone_depth_projection":
+        return PROJECTION_TARGETS.get(module_name)
     return None
 
 
