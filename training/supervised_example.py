@@ -176,7 +176,7 @@ def build_ref_clone_tata_example(
     ref_audio_path: str | Path,
     ref_text: str,
 ) -> dict[str, torch.Tensor]:
-    """ref_clone_tata: [S0] + ref_text + ref_audio + [S0] + target_text + target_audio"""
+    """ref_clone_tata: [S0] + ref_text + ref_audio + [S0] + target_text (target_audio is labels)"""
     transcript = transcript.strip()
     if not transcript:
         raise ValueError("transcript must not be empty")
@@ -191,7 +191,6 @@ def build_ref_clone_tata_example(
         {"type": "text", "text": f"{prefix}{ref_text}"},
         {"type": "audio", "audio_path": str(ref_audio_path), "append_eos": True},
         {"type": "text", "text": f"{prefix}{transcript}"},
-        {"type": "audio", "audio_path": str(audio_path), "append_eos": True},
     ]
     return _build_example_from_segments(
         tokenizer, audio_tokenizer, model_config, segments=segments, target_audio_path=audio_path
@@ -210,7 +209,7 @@ def build_ref_edit_tata_example(
     ref_text: str,
     instruction: str,
 ) -> dict[str, torch.Tensor]:
-    """ref_edit_tata: [S0] + ref_text + ref_audio + [S0] + <ins_bos> + instruction + <ins_eos> + target_text + target_audio"""
+    """ref_edit_tata: [S0] + ref_text + ref_audio + [S0] + <ins_bos> + instruction + <ins_eos> + target_text (target_audio is labels)"""
     transcript = transcript.strip()
     if not transcript:
         raise ValueError("transcript must not be empty")
@@ -229,7 +228,6 @@ def build_ref_edit_tata_example(
         {"type": "text", "text": f"{prefix}{ref_text}"},
         {"type": "audio", "audio_path": str(ref_audio_path), "append_eos": True},
         {"type": "text", "text": f"{prefix}{INSTRUCTION_BOS}{instruction}{INSTRUCTION_EOS}{transcript}"},
-        {"type": "audio", "audio_path": str(audio_path), "append_eos": True},
     ]
     return _build_example_from_segments(
         tokenizer, audio_tokenizer, model_config, segments=segments, target_audio_path=audio_path
