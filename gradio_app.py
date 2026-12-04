@@ -216,6 +216,7 @@ def build_ui() -> gr.Blocks:
                         audio_output = gr.Audio(label="Output", type="filepath")
 
             with gr.TabItem("🎭 Voice Cloning"):
+                gr.Markdown("**Clone only** — reference audio + transcript (no instruction)")
                 with gr.Row():
                     with gr.Column(scale=2):
                         clone_text = gr.Textbox(label="Text to Synthesize", placeholder="Enter text for the cloned voice...", lines=4)
@@ -228,6 +229,22 @@ def build_ui() -> gr.Blocks:
                         clone_status = gr.Textbox(label="Status", interactive=False)
                     with gr.Column(scale=1):
                         clone_output = gr.Audio(label="Output", type="filepath")
+
+            with gr.TabItem("🎯 Voice Direction"):
+                gr.Markdown("**Reference voice + instruction** — guide the cloned voice with style instructions")
+                with gr.Row():
+                    with gr.Column(scale=2):
+                        direct_text = gr.Textbox(label="Text to Synthesize", placeholder="Enter text...", lines=4)
+                        direct_ref_audio = gr.Audio(label="Reference Audio", type="filepath")
+                        direct_ref_text = gr.Textbox(label="Reference Transcript", placeholder="Transcript of the reference audio", lines=2)
+                        direct_instruction = gr.Textbox(label="Style Instruction", placeholder="Speak in a cheerful, energetic tone.", value="Speak clearly and naturally.", lines=2)
+                        with gr.Row():
+                            direct_cfg = gr.Slider(label="CFG Scale", minimum=0.1, maximum=5.0, value=DEFAULT_CFG_SCALE, step=0.1)
+                            direct_seed = gr.Number(label="Seed", value=42, precision=0)
+                        direct_btn = gr.Button("Generate", variant="primary")
+                        direct_status = gr.Textbox(label="Status", interactive=False)
+                    with gr.Column(scale=1):
+                        direct_output = gr.Audio(label="Output", type="filepath")
 
         load_btn.click(
             fn=tts.load_model,
@@ -245,6 +262,12 @@ def build_ui() -> gr.Blocks:
             fn=tts.generate,
             inputs=[clone_text, gr.State(""), ref_audio, ref_text, clone_cfg, clone_seed],
             outputs=[clone_output, clone_status],
+        )
+
+        direct_btn.click(
+            fn=tts.generate,
+            inputs=[direct_text, direct_instruction, direct_ref_audio, direct_ref_text, direct_cfg, direct_seed],
+            outputs=[direct_output, direct_status],
         )
 
         gr.Examples(
